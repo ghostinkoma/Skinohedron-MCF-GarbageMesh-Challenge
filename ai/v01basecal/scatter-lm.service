@@ -1,0 +1,13 @@
+[Unit]
+Description=Scatter-connect LM backend (generate + training)
+After=network.target
+
+[Service]
+User=sinhex
+ExecStart=/usr/bin/python3 /home/sinhex/scatter-lm/scatter_server.py
+WorkingDirectory=/home/sinhex/scatter-lm
+Restart=on-failure
+Nice=5
+
+[Install]
+WantedBy=multi-user.target
