@@ -9,6 +9,7 @@ BASE = os.path.expanduser('~/scatter-lm')
 import sys; sys.path.insert(0, BASE)
 import self_memory
 self_memory.seed()
+self_memory.init_character_schema()
 MODEL = os.path.join(BASE, 'model-user.bin')
 if not os.path.exists(MODEL):
     shutil.copy(os.path.join(BASE, 'model.bin'), MODEL)
@@ -115,7 +116,7 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == '/trends':
                 return self._json({'text': x_trends_text()})
             if u.path == '/memory/context':
-                return self._json(self_memory.context())
+                return self._json(self_memory.context(q=q))
         except Exception as e:
             return self._json({'error': str(e)}, 502)
         return self._json({'error': 'not found'}, 404)
