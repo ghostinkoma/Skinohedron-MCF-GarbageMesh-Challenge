@@ -3,9 +3,12 @@
 LAN/tailnet only (no auth), same trust level as the chat UI."""
 import json, os, re, shutil, subprocess, urllib.request, urllib.parse, html
 import xml.etree.ElementTree as ET
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = os.path.expanduser('~/scatter-lm')
+import sys; sys.path.insert(0, BASE)
+import self_memory
+self_memory.seed()
 MODEL = os.path.join(BASE, 'model-user.bin')
 if not os.path.exists(MODEL):
     shutil.copy(os.path.join(BASE, 'model.bin'), MODEL)
@@ -42,12 +45,15 @@ def weather(q):
                          "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
                          "&timezone=Asia%2FTokyo&forecast_days=3"))
     cur, d = fc['current'], fc['daily']
-    lines = [f"{place}の天気（Open-Meteo）",
+    lines = [f"本日の{place}の天気は{WMO.get(d['weather_code'][0],'-')}、"
+             f"{d['temperature_2m_min'][0]}〜{d['temperature_2m_max'][0]}℃、"
+             f"降水確率{d['precipitation_probability_max'][0]}%です。",
              f"現在: {WMO.get(cur['weather_code'],'-')} {cur['temperature_2m']}℃ 風速{cur['wind_speed_10m']}km/h"]
     for i, label in enumerate(['今日','明日','明後日']):
         lines.append(f"{label}: {WMO.get(d['weather_code'][i],'-')} "
                      f"{d['temperature_2m_min'][i]}〜{d['temperature_2m_max'][i]}℃ "
                      f"降水確率{d['precipitation_probability_max'][i]}%")
+    lines.append('ほかに調べたい都市があればおっしゃってください。')
     return '\n'.join(lines)
 
 def web_search(q):
@@ -102,11 +108,14 @@ class Handler(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(u.query).get('q', [''])[0][:200]
         try:
             if u.path == '/weather':
-                return self._json({'text': weather(q)})
+                place = urllib.parse.parse_qs(u.query).get('place', [''])[0][:20]
+                return self._json({'text': weather(place + ' ' + q if place else q)})
             if u.path == '/search':
                 return self._json({'text': web_search(q)})
             if u.path == '/trends':
                 return self._json({'text': x_trends_text()})
+            if u.path == '/memory/context':
+                return self._json(self_memory.context())
         except Exception as e:
             return self._json({'error': str(e)}, 502)
         return self._json({'error': 'not found'}, 404)
@@ -135,9 +144,12 @@ class Handler(BaseHTTPRequestHandler):
                                   str(steps), '0.003', MODEL],
                                  capture_output=True, timeout=300)
             return self._json({'log': out.stdout.decode('utf-8', 'replace')})
+        if self.path == '/memory/remember':
+            self_memory.remember(str(req.get('role','user')), str(req.get('content','')))
+            return self._json({'ok': True, 'db_bytes': self_memory.db_size()})
         if self.path == '/reset':
             shutil.copy(os.path.join(BASE, 'model.bin'), MODEL)
             return self._json({'ok': True})
         return self._json({'error': 'not found'}, 404)
 
-HTTPServer(('127.0.0.1', 8082), Handler).serve_forever()
+ThreadingHTTPServer(('127.0.0.1', 8082), Handler).serve_forever()
