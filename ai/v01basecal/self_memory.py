@@ -238,3 +238,64 @@ def character_summary(name='pizero-mascot'):
     c.close()
     top = '、'.join(f'{t}={v}' for t, v in pers)
     return f"[人格] {core.get('Ξ','')} 性格の強い軸: {top}。動機: {core.get('M','')}"
+
+# ---- Object / scene hybrid memory ----
+SCENE_SQL = os.path.join(BASE, 'scene_schema.sql')
+
+def init_scene_schema():
+    c = conn()
+    if os.path.exists(SCENE_SQL):
+        c.executescript(open(SCENE_SQL).read())
+    c.commit(); c.close()
+
+def record_scene(name, place, objects, relations=None, doc=None, confidence=1.0):
+    """objects: [{kind,x,y,z,confidence,doc}] relations: [{subject,relation,object,confidence}]
+    subject/object are indexes into objects."""
+    c = conn()
+    now = time.time()
+    cur = c.execute('INSERT INTO scene(name,place,doc,confidence,created) VALUES(?,?,?,?,?)',
+                    (name, place, _json.dumps(doc or {}, ensure_ascii=False), confidence, now))
+    scene_id = cur.lastrowid
+    ids = []
+    for o in objects:
+        x, y, z = float(o.get('x', 0)), float(o.get('y', 0)), float(o.get('z', 0))
+        cur = c.execute(
+            'INSERT INTO object(scene_id,kind,x,y,z,confidence,doc,created) VALUES(?,?,?,?,?,?,?,?)',
+            (scene_id, str(o.get('kind', 'unknown')), x, y, z,
+             float(o.get('confidence', 1.0)),
+             _json.dumps(o.get('doc', {}), ensure_ascii=False), now))
+        oid = cur.lastrowid
+        ids.append(oid)
+        c.execute('INSERT INTO object_rtree(id,x0,x1,y0,y1,z0,z1) VALUES(?,?,?,?,?,?,?)',
+                  (oid, x, x, y, y, z, z))
+    for r in (relations or []):
+        c.execute('INSERT INTO object_relation(scene_id,subject_id,relation,object_id,confidence,created) VALUES(?,?,?,?,?,?)',
+                  (scene_id, ids[int(r['subject'])], str(r['relation']),
+                   ids[int(r['object'])], float(r.get('confidence', 1.0)), now))
+    prune_if_needed(c)
+    c.commit(); c.close()
+    return scene_id
+
+def search_objects(kind='', min_conf=0.0, limit=20):
+    c = conn()
+    rows = c.execute(
+        '''SELECT o.id,o.scene_id,o.kind,o.x,o.y,o.z,o.confidence,s.name,s.place
+           FROM object o JOIN scene s ON s.id=o.scene_id
+           WHERE (?='' OR o.kind=?) AND o.confidence>=?
+           ORDER BY o.confidence DESC LIMIT ?''',
+        (kind, kind, min_conf, limit)).fetchall()
+    c.close()
+    return [{'id': r[0], 'scene_id': r[1], 'kind': r[2], 'x': r[3], 'y': r[4],
+             'z': r[5], 'confidence': r[6], 'scene': r[7], 'place': r[8]} for r in rows]
+
+def near_objects(x, y, z=0.0, radius=1.0, limit=20):
+    c = conn()
+    rows = c.execute(
+        '''SELECT o.id,o.kind,o.x,o.y,o.z,o.confidence FROM object_rtree r
+           JOIN object o ON o.id=r.id
+           WHERE r.x0>=? AND r.x1<=? AND r.y0>=? AND r.y1<=? AND r.z0>=? AND r.z1<=?
+           LIMIT ?''',
+        (x-radius, x+radius, y-radius, y+radius, z-radius, z+radius, limit)).fetchall()
+    c.close()
+    return [{'id': r[0], 'kind': r[1], 'x': r[2], 'y': r[3], 'z': r[4],
+             'confidence': r[5]} for r in rows]

@@ -10,6 +10,7 @@ import sys; sys.path.insert(0, BASE)
 import self_memory
 self_memory.seed()
 self_memory.init_character_schema()
+self_memory.init_scene_schema()
 MODEL = os.path.join(BASE, 'model-user.bin')
 if not os.path.exists(MODEL):
     shutil.copy(os.path.join(BASE, 'model.bin'), MODEL)
@@ -115,6 +116,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'text': web_search(q)})
             if u.path == '/trends':
                 return self._json({'text': x_trends_text()})
+            if u.path == '/scene/search':
+                qs = urllib.parse.parse_qs(u.query)
+                return self._json({'objects': self_memory.search_objects(
+                    qs.get('kind',[''])[0][:50],
+                    float(qs.get('min_conf',['0'])[0]))})
+            if u.path == '/scene/near':
+                qs = urllib.parse.parse_qs(u.query)
+                return self._json({'objects': self_memory.near_objects(
+                    float(qs.get('x',['0'])[0]), float(qs.get('y',['0'])[0]),
+                    float(qs.get('z',['0'])[0]), float(qs.get('r',['1'])[0]))})
             if u.path == '/memory/context':
                 return self._json(self_memory.context(q=q))
         except Exception as e:
@@ -145,6 +156,12 @@ class Handler(BaseHTTPRequestHandler):
                                   str(steps), '0.003', MODEL],
                                  capture_output=True, timeout=300)
             return self._json({'log': out.stdout.decode('utf-8', 'replace')})
+        if self.path == '/scene/record':
+            sid = self_memory.record_scene(
+                str(req.get('name',''))[:100], str(req.get('place',''))[:100],
+                req.get('objects', [])[:500], req.get('relations', [])[:500],
+                req.get('doc'), float(req.get('confidence', 1.0)))
+            return self._json({'ok': True, 'scene_id': sid})
         if self.path == '/memory/remember':
             self_memory.remember(str(req.get('role','user')), str(req.get('content','')))
             return self._json({'ok': True, 'db_bytes': self_memory.db_size()})
