@@ -246,6 +246,9 @@ def init_scene_schema():
     c = conn()
     if os.path.exists(SCENE_SQL):
         c.executescript(open(SCENE_SQL).read())
+    media_sql = os.path.join(BASE, 'media_schema.sql')
+    if os.path.exists(media_sql):
+        c.executescript(open(media_sql).read())
     c.commit(); c.close()
 
 def record_scene(name, place, objects, relations=None, doc=None, confidence=1.0):

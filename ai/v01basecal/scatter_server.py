@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = os.path.expanduser('~/scatter-lm')
 import sys; sys.path.insert(0, BASE)
-import self_memory
+import self_memory, media_gen
 self_memory.seed()
 self_memory.init_character_schema()
 self_memory.init_scene_schema()
@@ -97,6 +97,12 @@ def x_trends_text():
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
+    def _bytes(self, body, ctype):
+        self.send_response(200)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
     def _json(self, obj, code=200):
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
@@ -116,6 +122,25 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'text': web_search(q)})
             if u.path == '/trends':
                 return self._json({'text': x_trends_text()})
+            if u.path == '/media/image':
+                return self._bytes(media_gen.image_png(q or 'pizero'), 'image/png')
+            if u.path == '/media/music':
+                return self._bytes(media_gen.music_wav(q or 'pizero'), 'audio/wav')
+            if u.path == '/media/video':
+                import tempfile
+                with tempfile.TemporaryDirectory() as td:
+                    for i, frame in enumerate(media_gen.frames_ppm(q or 'pizero')):
+                        open(f'{td}/{i:03d}.ppm', 'wb').write(frame)
+                    out = subprocess.run(
+                        ['ffmpeg', '-y', '-framerate', '8', '-i', f'{td}/%03d.ppm',
+                         '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags',
+                         'frag_keyframe+empty_moov', '-f', 'mp4', 'pipe:1'],
+                        capture_output=True, timeout=120)
+                    return self._bytes(out.stdout, 'video/mp4')
+            if u.path == '/tts':
+                out = subprocess.run(['espeak-ng', '-v', 'ja', '--stdout', q[:200]],
+                                     capture_output=True, timeout=60)
+                return self._bytes(out.stdout, 'audio/wav')
             if u.path == '/scene/search':
                 qs = urllib.parse.parse_qs(u.query)
                 return self._json({'objects': self_memory.search_objects(
