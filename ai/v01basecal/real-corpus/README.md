@@ -51,3 +51,15 @@ but no coherent meaning yet at this scale.
 - 4000 steps x 32 x 64 = 8.2M byte-tokens seen (~9 epochs).
 - Next: scaling (D, steps), more seeds, GRU/tiny-Transformer
   baselines, longer training, standard corpus (WikiText/enwik8).
+
+## Scaling + seeds (2026-12-20, rerun after runtime restart)
+
+| model | params | test loss |
+|---|---|---|
+| D=192 S=6 seed3 | 101k | 1.350 |
+| D=192 S=6 seed1 | 101k | 1.348 |
+| D=192 S=6 seed2 | 101k | 1.352 |
+| D=384 S=8 seed0 | 203k | **1.306** |
+
+D=192 across 3 seeds: 1.350 ± 0.002 (very stable).
+Doubling D (101k -> 203k params) improves test loss by 0.044.
