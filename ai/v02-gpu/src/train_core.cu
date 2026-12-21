@@ -2,15 +2,14 @@
 // Fixed S-parameter scatter propagation + learnable sparse connect,
 // byte-level, tanh, manual BPTT, Adam, warmup+cosine, hashed sampler.
 //
-// Build (GTX 660 / Kepler):
-//   nvcc -O3 -arch=sm_30 -o train_core.exe src\train_core.cu
+// Build (GTX 660 / Kepler sm_30 needs CUDA 10.2 + VS 2019 host compiler):
+//   nvcc -O3 -arch=sm_30 -Xcompiler /openmp -o train_core.exe src\train_core.cu
 // CPU fallback (no CUDA toolkit / no GPU):
 //   g++ -O3 -fopenmp -x c++ -o train_core src/train_core.cu
 // The CUDA path is compiled only when __CUDACC__ is defined; at runtime
 // --device auto falls back to CPU if no CUDA device is present.
 //
-// Model file format is byte-compatible with ~/workspace/v02/train_sparse.c
-// for the same D/K/S: E,W,bo,g,b,gin,sp (float32), perms,sp_idx (int32).
+// Model file format: E,W,bo,g,b,gin,sp (float32), perms,sp_idx (int32).
 // A "<out>.meta" text sidecar records D/K/S/T so resume/UI can check shape.
 // Stop file: create "<out>.stop" to request graceful shutdown (checked every
 // log_every steps); the Java UI uses this for the Stop button.
@@ -27,6 +26,9 @@
 #endif
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
+#endif
+#if defined(__CUDACC__) || defined(CUDA_EMU)
+#define HAVE_GPU_PATH 1
 #define CUDA_CHECK(x) do{ cudaError_t e=(x); if(e!=cudaSuccess){ \
     fprintf(stderr,"CUDA error %s at %s:%d\n",cudaGetErrorString(e),__FILE__,__LINE__); exit(2);} }while(0)
 #endif
@@ -93,11 +95,11 @@ struct Layout {
 struct Model {
     Config c; Layout L;
     std::vector<float> p, m, v;       // params, Adam m/v
-    std::vector<int> perms, inv_perms, sp_idx;
+    std::vector<int> perms, sp_idx;
     unsigned rng = 999;
     Model(const Config& cfg): c(cfg), L(cfg.D,cfg.K,cfg.S) {
         p.assign(L.total,0); m.assign(L.total,0); v.assign(L.total,0);
-        perms.resize((size_t)c.S*c.D); inv_perms.resize((size_t)c.S*c.D);
+        perms.resize((size_t)c.S*c.D);
         sp_idx.resize((size_t)c.D*c.K);
     }
     unsigned rnd(){ rng=rng*1664525u+1013904223u; return rng>>8; }
@@ -121,7 +123,6 @@ struct Model {
                 q%=D; if(q<0)q+=D;
                 perms[(size_t)s*D+i]=(q+s*37)%D;
             }
-            for(int i=0;i<D;i++) inv_perms[(size_t)s*D+perms[(size_t)s*D+i]]=i;
         }
     }
     bool save(const std::string& path, long gstep){
@@ -151,10 +152,7 @@ struct Model {
         ok+=fread(perms.data(),4,perms.size(),f);
         ok+=fread(sp_idx.data(),4,sp_idx.size(),f);
         fclose(f);
-        if(ok!=L.total+perms.size()+sp_idx.size()) return false;
-        for(int s=0;s<c.S;s++)
-            for(int i=0;i<c.D;i++) inv_perms[(size_t)s*c.D+perms[(size_t)s*c.D+i]]=i;
-        return true;
+        return ok==L.total+perms.size()+sp_idx.size();
     }
     bool load_adam(const std::string& path, long* step_out){
         FILE* f=fopen(path.c_str(),"rb"); if(!f) return false;
@@ -239,7 +237,8 @@ struct CpuTrainer {
                     gr[L.b+(size_t)s*D+i]+=dpre;
                     du[i]=dpre*p[L.g+(size_t)s*D+i];
                 }
-                for(int i=0;i<D;i++) dy[mo.inv_perms[(size_t)s*D+i]]=du[i];
+                // forward was u[i]=y[perm[i]], so the gradient flows back to y[perm[i]]
+                for(int i=0;i<D;i++) dy[mo.perms[(size_t)s*D+i]]=du[i];
                 for(int q=0;q<D;q+=4){ float mm=0.5f*(dy[q]+dy[q+1]+dy[q+2]+dy[q+3]);
                     dx[q]=mm-dy[q];dx[q+1]=mm-dy[q+1];dx[q+2]=mm-dy[q+2];dx[q+3]=mm-dy[q+3]; }
             }
@@ -277,7 +276,7 @@ struct CpuTrainer {
         for(long i=0;i<(long)mo.L.total;i++){
             float gr=0; for(int t=0;t<NT;t++) gr+=grads[t][i];
             gr/=mo.c.batch;
-            if(gr>1)gr=1; if(gr<-1)gr=-1;
+            gr=std::min(1.0f,std::max(-1.0f,gr));
             mo.m[i]=0.9f*mo.m[i]+0.1f*gr;
             mo.v[i]=0.999f*mo.v[i]+0.001f*gr*gr;
             mo.p[i]-=lr*(mo.m[i]/bc1)/(sqrtf(mo.v[i]/bc2)+1e-8f);
@@ -285,164 +284,186 @@ struct CpuTrainer {
     }
 };
 
-#ifdef __CUDACC__
+#ifdef HAVE_GPU_PATH
 // ---------------- CUDA path (Kepler sm_30 friendly) ----------------
-// One block per sequence, 256 threads stride over D. Plain global memory +
-// float atomicAdd (supported on sm_30). No cooperative groups. Micro-batching
-// caps the u/xc activation cache at ~384 MB so D=4096 K=256 fits GTX 660.
+// The recurrence runs as ONE kernel per direction (block = sequence, loop
+// over t inside, working vectors in shared memory). Everything that does not
+// feed the recurrence (output head, all weight gradients) is hoisted out of
+// the time loop and done with batched GEMMs / per-parameter reductions, so
+// there are no float atomics on weights at all.
+#ifdef __CUDACC__
+#define LAUNCH(k,g,b,sh,...) k<<<(g),(b),(sh)>>>(__VA_ARGS__)
+#define DYN_SHARED(name) extern __shared__ float name[]
+#else
+#define LAUNCH(k,g,b,sh,...) cuemu::launch((g),(b),(sh),k,__VA_ARGS__)
+#define DYN_SHARED(name) float* name=(float*)cuemu::dynsh.data()
+#endif
+static const int MAX_GPU_D = 6144;   // 2*D floats of shared memory <= 48 KB
+
 struct GpuOff { int E,W,bo,g,b,gin,sp; };
-__global__ void k_input(const float* p,GpuOff o,const unsigned char* xs,
-                        const float* h,float* x,int D,int T,int t){
-    int seq=blockIdx.x; int tok=xs[seq*T+t];
-    for(int i=threadIdx.x;i<D;i+=blockDim.x)
-        x[seq*D+i]=h[seq*D+i]+p[o.gin+i]*p[o.E+tok*D+i];
-}
-__global__ void k_scatter_y(const float* x,float* y,int D){
-    int seq=blockIdx.x; const float* xs=x+seq*D; float* ys=y+seq*D;
-    for(int i=threadIdx.x;i<D;i+=blockDim.x){
-        int q=i&~3; float mm=0.5f*(xs[q]+xs[q+1]+xs[q+2]+xs[q+3]);
-        ys[i]=mm-xs[i];
-    }
-}
-// FIX: added T_val param; replaced gridDim.y (which caused B*T blocks) with T_val.
-// Launch with <<<B,256>>> (not <<<dim3(B,T),256>>>).
-__global__ void k_scatter_x(const float* p,GpuOff o,const int* perms,const float* y,
-                            float* x,float* u,float* xc,int D,int S,int T_val,int t,int s){
-    int seq=blockIdx.x;
-    for(int i=threadIdx.x;i<D;i+=blockDim.x){
-        float uu=y[seq*D+perms[s*D+i]];
-        u[((seq*T_val+t)*S+s)*D+i]=uu;
-        float vv=tanhf(p[o.g+s*D+i]*uu+p[o.b+s*D+i]);
-        xc[((seq*T_val+t)*S+s)*D+i]=vv;
-        x[seq*D+i]=vv;
-    }
-}
-__global__ void k_sparse(const float* p,GpuOff o,const int* sp_idx,const float* x,
-                         float* xf,float* so,float* h,int D,int K,int T,int t){
-    int seq=blockIdx.x; float inv=1.0f/sqrtf((float)K);
-    for(int i=threadIdx.x;i<D;i+=blockDim.x){
-        float xi=x[seq*D+i]; xf[(seq*T+t)*D+i]=xi;
-        float acc=0;
-        for(int k=0;k<K;k++) acc+=p[o.sp+i*K+k]*x[seq*D+sp_idx[i*K+k]];
-        float s2=tanhf(acc*inv);
-        so[(seq*T+t)*D+i]=s2; h[seq*D+i]=xi+0.5f*s2;
-    }
-}
-__global__ void k_logits(const float* p,GpuOff o,const float* h,float* logits,int D){
-    int seq=blockIdx.x, r=threadIdx.x; // blockDim.x == V == 256
-    float acc=p[o.bo+r]; const float* row=p+o.W+r*D; const float* hh=h+seq*D;
-    for(int j=0;j<D;j++) acc+=row[j]*hh[j];
-    logits[seq*256+r]=acc;
-}
-// FIX: replaced single-thread version (if(threadIdx.x!=0) return) with
-// 256-thread parallel softmax using warp shuffle reductions (sm_30+).
-// Launch: k_softmax<<<B,256>>>
-__global__ void k_softmax(const unsigned char* ys,float* logits,float* probs,
-                          float* loss,int T,int t){
-    int seq=blockIdx.x;
-    int tid=threadIdx.x;        // one thread per vocab element (0..255)
-    __shared__ float smem[8];   // 8 warps
 
-    float lv=logits[seq*256+tid];
-
-    // warp-level max
-    float wmax=lv;
-    for(int off=16;off>=1;off>>=1) wmax=fmaxf(wmax,__shfl_down_sync(0xffffffffu,wmax,off));
-    int warp=tid>>5, lane=tid&31;
-    if(lane==0) smem[warp]=wmax;
-    __syncthreads();
-    // block-level max (read by all threads)
-    float gmax=smem[0];
-    for(int i=1;i<8;i++) gmax=fmaxf(gmax,smem[i]);
-
-    // exp and store
-    float ev=expf(lv-gmax);
-    probs[(seq*T+t)*256+tid]=ev;
-
-    // warp-level sum
-    float wsum=ev;
-    for(int off=16;off>=1;off>>=1) wsum+=__shfl_down_sync(0xffffffffu,wsum,off);
-    if(lane==0) smem[warp]=wsum;
-    __syncthreads();
-    float gsum=smem[0];
-    for(int i=1;i<8;i++) gsum+=smem[i];
-
-    // normalize
-    probs[(seq*T+t)*256+tid]/=gsum;
-    __syncthreads();
-
-    // loss accumulation: only the correct-token thread contributes
-    if(tid==(int)ys[seq*T+t])
-        atomicAdd(loss,-logf(probs[(seq*T+t)*256+tid]+1e-12f));
-}
-__global__ void k_head_bwd(const float* p,GpuOff o,float* gr,const unsigned char* ys,
-                           const float* probs,const float* xf,const float* so,
-                           float* dh,int D,int T,int t){
-    int seq=blockIdx.x; int ytok=ys[seq*T+t];
-    for(int j=threadIdx.x;j<D;j+=blockDim.x){
-        float hj=xf[(seq*T+t)*D+j]+0.5f*so[(seq*T+t)*D+j];
-        float acc=0;
-        for(int r=0;r<256;r++){
-            float dl=probs[(seq*T+t)*256+r]-(r==ytok?1.0f:0.0f);
-            atomicAdd(&gr[o.W+r*D+j],dl*hj);
-            acc+=dl*p[o.W+r*D+j];
+// Forward recurrence over all T steps. Caches: u,xc [R,S,D]; xf,so,hbuf [R,D]
+// where R = B*T rows ordered (seq,t).
+__global__ void k_forward(const float* p,GpuOff o,const int* perms,const float* spT,
+                          const int* idxT,const unsigned char* xs,float* u,float* xc,
+                          float* xf,float* so,float* hbuf,float* hcur,
+                          int D,int K,int S,int T){
+    DYN_SHARED(sh); float* x=sh; float* y=sh+D;
+    int seq=blockIdx.x; float* h=hcur+(size_t)seq*D; float inv=1.0f/sqrtf((float)K);
+    for(int i=threadIdx.x;i<D;i+=blockDim.x) h[i]=0;
+    for(int t=0;t<T;t++){
+        int tok=xs[seq*T+t]; size_t r=(size_t)seq*T+t;
+        for(int i=threadIdx.x;i<D;i+=blockDim.x) x[i]=h[i]+p[o.gin+i]*p[o.E+tok*D+i];
+        __syncthreads();
+        for(int s=0;s<S;s++){
+            for(int i=threadIdx.x;i<D;i+=blockDim.x){
+                int q=i&~3; y[i]=0.5f*(x[q]+x[q+1]+x[q+2]+x[q+3])-x[i];
+            }
+            __syncthreads();
+            size_t c=(r*S+s)*D;
+            for(int i=threadIdx.x;i<D;i+=blockDim.x){
+                float uu=y[perms[s*D+i]];
+                u[c+i]=uu;
+                float vv=tanhf(p[o.g+s*D+i]*uu+p[o.b+s*D+i]);
+                xc[c+i]=vv; x[i]=vv;
+            }
+            __syncthreads();
         }
-        dh[seq*D+j]+=acc;
-    }
-    if(threadIdx.x<256){
-        int r=threadIdx.x;
-        float dl=probs[(seq*T+t)*256+r]-(r==ytok?1.0f:0.0f);
-        atomicAdd(&gr[o.bo+r],dl);
-    }
-}
-__global__ void k_copy(const float* a,float* b,int D){
-    int seq=blockIdx.x;
-    for(int i=threadIdx.x;i<D;i+=blockDim.x) b[seq*D+i]=a[seq*D+i];
-}
-__global__ void k_sparse_bwd(const float* p,GpuOff o,float* gr,const int* sp_idx,
-                             const float* xf,const float* so,const float* dh,
-                             float* dx,int D,int K,int T,int t){
-    int seq=blockIdx.x; float inv=1.0f/sqrtf((float)K);
-    for(int i=threadIdx.x;i<D;i+=blockDim.x){
-        float s2=so[(seq*T+t)*D+i];
-        float pre=0.5f*dh[seq*D+i]*(1-s2*s2)*inv;
-        for(int k=0;k<K;k++){
-            atomicAdd(&gr[o.sp+i*K+k],pre*xf[(seq*T+t)*D+sp_idx[i*K+k]]);
-            atomicAdd(&dx[seq*D+sp_idx[i*K+k]],pre*p[o.sp+i*K+k]);
+        for(int i=threadIdx.x;i<D;i+=blockDim.x){
+            float acc=0;
+            for(int k=0;k<K;k++) acc+=spT[(size_t)k*D+i]*x[idxT[(size_t)k*D+i]];
+            float s2=tanhf(acc*inv), xi=x[i], hv=xi+0.5f*s2;
+            xf[r*D+i]=xi; so[r*D+i]=s2; h[i]=hv; hbuf[r*D+i]=hv;
         }
+        __syncthreads();
     }
 }
-__global__ void k_scatter_bwd1(const float* p,GpuOff o,float* gr,const float* u,
-                               const float* xc,const float* dx,float* du,
-                               int D,int S,int T,int t,int s){
-    int seq=blockIdx.x;
-    for(int i=threadIdx.x;i<D;i+=blockDim.x){
-        float xo=xc[((seq*T+t)*S+s)*D+i];
-        float dpre=dx[seq*D+i]*(1-xo*xo);
-        atomicAdd(&gr[o.g+s*D+i],dpre*u[((seq*T+t)*S+s)*D+i]);
-        atomicAdd(&gr[o.b+s*D+i],dpre);
-        du[seq*D+i]=dpre*p[o.g+s*D+i];
+
+// C[M,N] (+)= A[M,K] * B[K,N] with arbitrary strides; 64x64 tiles, 4x4 per thread.
+__global__ void k_gemm(int M,int N,int Kd,const float* A,int sam,int sak,
+                       const float* Bmat,int sbk,int sbn,float* C,int ldc,int acc){
+    __shared__ float As[16][65];
+    __shared__ float Bs[16][65];
+    int tid=threadIdx.x, tx=tid&15, ty=tid>>4;
+    int m0=blockIdx.y*64, n0=blockIdx.x*64;
+    float c[4][4];
+    for(int i=0;i<4;i++) for(int j=0;j<4;j++) c[i][j]=0;
+    for(int k0=0;k0<Kd;k0+=16){
+        for(int l=0;l<4;l++){
+            int idx=tid+256*l, mm, kk, nn;
+            if(sak==1){ kk=idx&15; mm=idx>>4; } else { mm=idx&63; kk=idx>>6; }
+            int m=m0+mm, k=k0+kk;
+            As[kk][mm]=(m<M&&k<Kd)?A[(size_t)m*sam+(size_t)k*sak]:0.0f;
+            if(sbn==1){ nn=idx&63; kk=idx>>6; } else { kk=idx&15; nn=idx>>4; }
+            int n=n0+nn; k=k0+kk;
+            Bs[kk][nn]=(n<N&&k<Kd)?Bmat[(size_t)k*sbk+(size_t)n*sbn]:0.0f;
+        }
+        __syncthreads();
+        for(int kk=0;kk<16;kk++){
+            float a[4],b[4];
+            for(int i=0;i<4;i++) a[i]=As[kk][ty+16*i];
+            for(int j=0;j<4;j++) b[j]=Bs[kk][tx+16*j];
+            for(int i=0;i<4;i++) for(int j=0;j<4;j++) c[i][j]+=a[i]*b[j];
+        }
+        __syncthreads();
+    }
+    for(int i=0;i<4;i++) for(int j=0;j<4;j++){
+        int m=m0+ty+16*i, n=n0+tx+16*j;
+        if(m<M&&n<N){ float* cp=C+(size_t)m*ldc+n; *cp=acc?*cp+c[i][j]:c[i][j]; }
     }
 }
-__global__ void k_scatter_bwd2(const int* inv,const float* du,float* dy,int D,int s){
-    int seq=blockIdx.x;
-    for(int i=threadIdx.x;i<D;i+=blockDim.x) dy[seq*D+inv[s*D+i]]=du[seq*D+i];
+
+// Row softmax over V=256 logits (+bias); writes dL = p - onehot in place.
+__global__ void k_softmax_rows(const float* p,GpuOff o,const unsigned char* ys,
+                               float* pr,float* loss){
+    __shared__ float red[256];
+    int row=blockIdx.x, r=threadIdx.x;
+    float lv=pr[(size_t)row*256+r]+p[o.bo+r];
+    red[r]=lv; __syncthreads();
+    for(int w=128;w>0;w>>=1){ if(r<w) red[r]=fmaxf(red[r],red[r+w]); __syncthreads(); }
+    float mx=red[0]; __syncthreads();
+    float e=expf(lv-mx);
+    red[r]=e; __syncthreads();
+    for(int w=128;w>0;w>>=1){ if(r<w) red[r]+=red[r+w]; __syncthreads(); }
+    float pv=e/red[0];
+    int yt=ys[row];
+    if(r==yt) atomicAdd(loss,-logf(pv+1e-12f));
+    pr[(size_t)row*256+r]=pv-(r==yt?1.0f:0.0f);
 }
-__global__ void k_scatter_bwd3(const float* dy,float* dx,int D){
-    int seq=blockIdx.x; const float* dys=dy+seq*D; float* dxs=dx+seq*D;
-    for(int i=threadIdx.x;i<D;i+=blockDim.x){
-        int q=i&~3; float mm=0.5f*(dys[q]+dys[q+1]+dys[q+2]+dys[q+3]);
-        dxs[i]=mm-dys[i];
+
+__global__ void k_bias_grad(float* gr,GpuOff o,const float* dl,int R){
+    int r=threadIdx.x; float acc=0;
+    for(int i=0;i<R;i++) acc+=dl[(size_t)i*256+r];
+    gr[o.bo+r]+=acc;
+}
+
+// Backward recurrence over all T steps (reverse). dhh = head gradient into h.
+// Outputs: pre [R,D] (sparse pre-activation grads), xc overwritten with the
+// scatter pre-activation grads, dxin [R,D] (grad wrt layer input x).
+__global__ void k_backward(const float* p,GpuOff o,const int* perms,const int* rev_ptr,
+                           const int* rev_i,const float* rev_sp,float* xc,const float* so,
+                           float* pre,const float* dhh,float* dxin,float* dhg,
+                           int D,int K,int S,int T){
+    DYN_SHARED(sh); float* dx=sh; float* dy=sh+D;
+    int seq=blockIdx.x; float* dh=dhg+(size_t)seq*D; float inv=1.0f/sqrtf((float)K);
+    for(int i=threadIdx.x;i<D;i+=blockDim.x) dh[i]=0;
+    for(int t=T-1;t>=0;t--){
+        size_t r=(size_t)seq*T+t;
+        for(int i=threadIdx.x;i<D;i+=blockDim.x){
+            float d=dh[i]+dhh[r*D+i]; dh[i]=d;
+            float s2=so[r*D+i], pv=0.5f*d*(1-s2*s2)*inv;
+            dy[i]=pv; pre[r*D+i]=pv;
+        }
+        __syncthreads();
+        for(int j=threadIdx.x;j<D;j+=blockDim.x){
+            float acc=dh[j];
+            for(int e=rev_ptr[j];e<rev_ptr[j+1];e++) acc+=dy[rev_i[e]]*rev_sp[e];
+            dx[j]=acc;
+        }
+        __syncthreads();
+        for(int s=S-1;s>=0;s--){
+            size_t c=(r*S+s)*D;
+            for(int i=threadIdx.x;i<D;i+=blockDim.x){
+                float xo=xc[c+i], dp=dx[i]*(1-xo*xo);
+                xc[c+i]=dp;
+                dy[perms[s*D+i]]=dp*p[o.g+s*D+i];
+            }
+            __syncthreads();
+            for(int i=threadIdx.x;i<D;i+=blockDim.x){
+                int q=i&~3; dx[i]=0.5f*(dy[q]+dy[q+1]+dy[q+2]+dy[q+3])-dy[i];
+            }
+            __syncthreads();
+        }
+        for(int i=threadIdx.x;i<D;i+=blockDim.x){ dxin[r*D+i]=dx[i]; dh[i]=dx[i]; }
+        __syncthreads();
     }
 }
-__global__ void k_embed_bwd(const float* p,GpuOff o,float* gr,const unsigned char* xs,
-                            const float* dx,float* dh,int D,int T,int t){
-    int seq=blockIdx.x; int tok=xs[seq*T+t];
-    for(int i=threadIdx.x;i<D;i+=blockDim.x){
-        atomicAdd(&gr[o.gin+i],dx[seq*D+i]*p[o.E+tok*D+i]);
-        atomicAdd(&gr[o.E+tok*D+i],dx[seq*D+i]*p[o.gin+i]);
-        dh[seq*D+i]=dx[seq*D+i];
+
+// thread e = k*D+i owns sp[i,k]
+__global__ void k_grad_sp(float* gr,GpuOff o,const float* pre,const float* xf,
+                          const int* idxT,int D,int K,int R){
+    int e=blockIdx.x*blockDim.x+threadIdx.x; if(e>=D*K) return;
+    int k=e/D, i=e%D, j=idxT[e]; float acc=0;
+    for(int r=0;r<R;r++) acc+=pre[(size_t)r*D+i]*xf[(size_t)r*D+j];
+    gr[o.sp+(size_t)i*K+k]+=acc;
+}
+__global__ void k_grad_gb(float* gr,GpuOff o,const float* u,const float* dpre,int D,int S,int R){
+    int e=blockIdx.x*blockDim.x+threadIdx.x; if(e>=S*D) return;
+    int s=e/D, i=e%D; float ag=0, ab=0;
+    for(int r=0;r<R;r++){ size_t c=((size_t)r*S+s)*D+i; float d=dpre[c]; ag+=d*u[c]; ab+=d; }
+    gr[o.g+e]+=ag; gr[o.b+e]+=ab;
+}
+// thread i owns column i of E and gin[i]: no two threads touch the same address
+__global__ void k_grad_embed(const float* p,float* gr,GpuOff o,const unsigned char* xs,
+                             const float* dxin,int D,int R){
+    int i=blockIdx.x*blockDim.x+threadIdx.x; if(i>=D) return;
+    float gin=p[o.gin+i], ag=0;
+    for(int r=0;r<R;r++){
+        float d=dxin[(size_t)r*D+i]; int tok=xs[r];
+        ag+=d*p[o.E+tok*D+i];
+        gr[o.E+tok*D+i]+=d*gin;
     }
+    gr[o.gin+i]+=ag;
 }
 __global__ void k_adam(float* p,float* m,float* v,const float* gr,long total,
                        float lr,float bc1,float bc2,int batch){
@@ -454,45 +475,81 @@ __global__ void k_adam(float* p,float* m,float* v,const float* gr,long total,
     v[i]=0.999f*v[i]+0.001f*g*g;
     p[i]-=lr*(m[i]/bc1)/(sqrtf(v[i]/bc2)+1e-8f);
 }
+// Coalesced working copies of sp: spT[k*D+i] and rev_sp[e] = sp[rev_src[e]].
+__global__ void k_refresh_sp(const float* p,GpuOff o,const int* rev_src,float* spT,
+                             float* rev_sp,int D,int K){
+    int e=blockIdx.x*blockDim.x+threadIdx.x; if(e>=D*K) return;
+    int k=e/D, i=e%D;
+    spT[e]=p[o.sp+(size_t)i*K+k];
+    rev_sp[e]=p[o.sp+rev_src[e]];
+}
+
+static void gemm(int M,int N,int Kd,const float* A,int sam,int sak,
+                 const float* B,int sbk,int sbn,float* C,int ldc,int acc){
+    dim3 g((N+63)/64,(M+63)/64);
+    LAUNCH(k_gemm,g,dim3(256),0,M,N,Kd,A,sam,sak,B,sbk,sbn,C,ldc,acc);
+}
 
 struct GpuTrainer {
     Model& mo; GpuOff o; int Bm;
-    float *p,*gr,*m,*v,*u,*xc,*xf,*so,*probs,*h,*x,*y,*dh,*dx,*du,*dy,*logits,*dloss;
-    int *perms,*inv,*sp_idx; unsigned char *xs,*ys;
-    explicit GpuTrainer(Model& model): mo(model) {
-        const Config& c=mo.c;
+    float *p,*gr,*m,*v,*u,*xc,*xf,*so,*hbuf,*dhh,*dxin,*probs,*hcur,*dhg,*dloss,*spT,*rev_sp;
+    int *perms,*idxT,*rev_ptr,*rev_i,*rev_src; unsigned char *xs,*ys;
+    explicit GpuTrainer(Model& model, size_t cache_cap=384u*1024*1024): mo(model) {
+        const Config& c=mo.c; int D=c.D,K=c.K,S=c.S,T=c.T;
         o={(int)mo.L.E,(int)mo.L.W,(int)mo.L.bo,(int)mo.L.g,(int)mo.L.b,
            (int)mo.L.gin,(int)mo.L.sp};
-        size_t cache_per_seq=(size_t)2*c.T*c.S*c.D*sizeof(float);
+        size_t per_seq=((size_t)2*S+5)*T*D*sizeof(float)+(size_t)T*V*sizeof(float);
         Bm=c.batch;
-        while(Bm>1 && cache_per_seq*(size_t)Bm>384u*1024*1024) Bm/=2;
+        while(Bm>1 && per_seq*(size_t)Bm>cache_cap) Bm=(Bm+1)/2;
         printf("CUDA micro-batch %d (effective batch %d)\n",Bm,c.batch);
         size_t P=mo.L.total;
-        CUDA_CHECK(cudaMalloc(&p,P*4)); CUDA_CHECK(cudaMalloc(&gr,P*4));
-        CUDA_CHECK(cudaMalloc(&m,P*4)); CUDA_CHECK(cudaMalloc(&v,P*4));
+        CUDA_CHECK(cudaMalloc((void**)&p,P*4)); CUDA_CHECK(cudaMalloc((void**)&gr,P*4));
+        CUDA_CHECK(cudaMalloc((void**)&m,P*4)); CUDA_CHECK(cudaMalloc((void**)&v,P*4));
         CUDA_CHECK(cudaMemcpy(p,mo.p.data(),P*4,cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(m,mo.m.data(),P*4,cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(v,mo.v.data(),P*4,cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMalloc(&perms,mo.perms.size()*4));
-        CUDA_CHECK(cudaMalloc(&inv,mo.inv_perms.size()*4));
-        CUDA_CHECK(cudaMalloc(&sp_idx,mo.sp_idx.size()*4));
+
+        // index tables: transposed sp_idx, and CSR of sp_idx by target neuron
+        size_t DK=(size_t)D*K;
+        std::vector<int> hidxT(DK), hptr(D+1,0), hrev_i(DK), hrev_src(DK);
+        for(int i=0;i<D;i++) for(int k=0;k<K;k++){
+            int j=mo.sp_idx[(size_t)i*K+k];
+            hidxT[(size_t)k*D+i]=j; hptr[j+1]++;
+        }
+        for(int j=0;j<D;j++) hptr[j+1]+=hptr[j];
+        std::vector<int> fill(hptr.begin(),hptr.end()-1);
+        for(int i=0;i<D;i++) for(int k=0;k<K;k++){
+            int j=mo.sp_idx[(size_t)i*K+k], e=fill[j]++;
+            hrev_i[e]=i; hrev_src[e]=i*K+k;
+        }
+        CUDA_CHECK(cudaMalloc((void**)&perms,mo.perms.size()*4));
         CUDA_CHECK(cudaMemcpy(perms,mo.perms.data(),mo.perms.size()*4,cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(inv,mo.inv_perms.data(),mo.inv_perms.size()*4,cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(sp_idx,mo.sp_idx.data(),mo.sp_idx.size()*4,cudaMemcpyHostToDevice));
-        size_t cache=(size_t)Bm*c.T*c.S*c.D;
-        CUDA_CHECK(cudaMalloc(&u,cache*4)); CUDA_CHECK(cudaMalloc(&xc,cache*4));
-        CUDA_CHECK(cudaMalloc(&xf,(size_t)Bm*c.T*c.D*4));
-        CUDA_CHECK(cudaMalloc(&so,(size_t)Bm*c.T*c.D*4));
-        CUDA_CHECK(cudaMalloc(&probs,(size_t)Bm*c.T*V*4));
-        size_t bd=(size_t)Bm*c.D*4;
-        CUDA_CHECK(cudaMalloc(&h,bd)); CUDA_CHECK(cudaMalloc(&x,bd));
-        CUDA_CHECK(cudaMalloc(&y,bd)); CUDA_CHECK(cudaMalloc(&dh,bd));
-        CUDA_CHECK(cudaMalloc(&dx,bd)); CUDA_CHECK(cudaMalloc(&du,bd));
-        CUDA_CHECK(cudaMalloc(&dy,bd));
-        CUDA_CHECK(cudaMalloc(&logits,(size_t)Bm*V*4));
-        CUDA_CHECK(cudaMalloc(&dloss,4));
-        CUDA_CHECK(cudaMalloc(&xs,(size_t)Bm*c.T));
-        CUDA_CHECK(cudaMalloc(&ys,(size_t)Bm*c.T));
+        CUDA_CHECK(cudaMalloc((void**)&idxT,DK*4));
+        CUDA_CHECK(cudaMemcpy(idxT,hidxT.data(),DK*4,cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc((void**)&rev_ptr,(D+1)*4));
+        CUDA_CHECK(cudaMemcpy(rev_ptr,hptr.data(),(D+1)*4,cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc((void**)&rev_i,DK*4));
+        CUDA_CHECK(cudaMemcpy(rev_i,hrev_i.data(),DK*4,cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc((void**)&rev_src,DK*4));
+        CUDA_CHECK(cudaMemcpy(rev_src,hrev_src.data(),DK*4,cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc((void**)&spT,DK*4));
+        CUDA_CHECK(cudaMalloc((void**)&rev_sp,DK*4));
+
+        size_t R=(size_t)Bm*T, cache=R*S*D;
+        CUDA_CHECK(cudaMalloc((void**)&u,cache*4)); CUDA_CHECK(cudaMalloc((void**)&xc,cache*4));
+        CUDA_CHECK(cudaMalloc((void**)&xf,R*D*4)); CUDA_CHECK(cudaMalloc((void**)&so,R*D*4));
+        CUDA_CHECK(cudaMalloc((void**)&hbuf,R*D*4)); CUDA_CHECK(cudaMalloc((void**)&dhh,R*D*4));
+        CUDA_CHECK(cudaMalloc((void**)&dxin,R*D*4));
+        CUDA_CHECK(cudaMalloc((void**)&probs,R*V*4));
+        CUDA_CHECK(cudaMalloc((void**)&hcur,(size_t)Bm*D*4));
+        CUDA_CHECK(cudaMalloc((void**)&dhg,(size_t)Bm*D*4));
+        CUDA_CHECK(cudaMalloc((void**)&dloss,4));
+        CUDA_CHECK(cudaMalloc((void**)&xs,R)); CUDA_CHECK(cudaMalloc((void**)&ys,R));
+        refresh();
+    }
+    void refresh(){
+        int DK=mo.c.D*mo.c.K;
+        LAUNCH(k_refresh_sp,(DK+255)/256,256,0,p,o,rev_src,spT,rev_sp,mo.c.D,mo.c.K);
     }
     void sync_to_host(){
         size_t P=mo.L.total;
@@ -502,44 +559,31 @@ struct GpuTrainer {
     }
     double step(const unsigned char* data,long n,long gstep,float lr){
         const Config& c=mo.c; int D=c.D,K=c.K,S=c.S,T=c.T;
+        size_t shb=(size_t)2*D*sizeof(float);
         CUDA_CHECK(cudaMemset(gr,0,mo.L.total*4));
         double total_loss=0; int seq_done=0;
         std::vector<unsigned char> hxs((size_t)Bm*T),hys((size_t)Bm*T);
         while(seq_done<c.batch){
-            int B=std::min(Bm,c.batch-seq_done);
+            int B=std::min(Bm,c.batch-seq_done), R=B*T;
             for(int seq=0;seq<B;seq++){
                 long st=sample_start(c.seed,gstep,seq_done+seq,n,T);
                 memcpy(&hxs[(size_t)seq*T],data+st,T);
                 memcpy(&hys[(size_t)seq*T],data+st+1,T);
             }
-            CUDA_CHECK(cudaMemcpy(xs,hxs.data(),(size_t)B*T,cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemcpy(ys,hys.data(),(size_t)B*T,cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemset(h,0,(size_t)B*D*4));
+            CUDA_CHECK(cudaMemcpy(xs,hxs.data(),(size_t)R,cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(ys,hys.data(),(size_t)R,cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemset(dloss,0,4));
-            for(int t=0;t<T;t++){
-                k_input<<<B,256>>>(p,o,xs,h,x,D,T,t);
-                for(int s=0;s<S;s++){
-                    k_scatter_y<<<B,256>>>(x,y,D);
-                    // FIX: launch B blocks (not B*T); T passed explicitly as T_val
-                    k_scatter_x<<<B,256>>>(p,o,perms,y,x,u,xc,D,S,T,t,s);
-                }
-                k_sparse<<<B,256>>>(p,o,sp_idx,x,xf,so,h,D,K,T,t);
-                k_logits<<<B,256>>>(p,o,h,logits,D);
-                // FIX: 256 threads per block for parallel softmax
-                k_softmax<<<B,256>>>(ys,logits,probs,dloss,T,t);
-            }
-            CUDA_CHECK(cudaMemset(dh,0,(size_t)B*D*4));
-            for(int t=T-1;t>=0;t--){
-                k_head_bwd<<<B,256>>>(p,o,gr,ys,probs,xf,so,dh,D,T,t);
-                k_copy<<<B,256>>>(dh,dx,D);
-                k_sparse_bwd<<<B,256>>>(p,o,gr,sp_idx,xf,so,dh,dx,D,K,T,t);
-                for(int s=S-1;s>=0;s--){
-                    k_scatter_bwd1<<<B,256>>>(p,o,gr,u,xc,dx,du,D,S,T,t,s);
-                    k_scatter_bwd2<<<B,256>>>(inv,du,dy,D,s);
-                    k_scatter_bwd3<<<B,256>>>(dy,dx,D);
-                }
-                k_embed_bwd<<<B,256>>>(p,o,gr,xs,dx,dh,D,T,t);
-            }
+            LAUNCH(k_forward,B,256,shb,p,o,perms,spT,idxT,xs,u,xc,xf,so,hbuf,hcur,D,K,S,T);
+            gemm(R,V,D, hbuf,D,1, p+o.W,1,D, probs,V,0);          // logits = H W^T
+            LAUNCH(k_softmax_rows,R,256,0,p,o,ys,probs,dloss);    // probs -> dL
+            LAUNCH(k_bias_grad,1,256,0,gr,o,probs,R);
+            gemm(R,D,V, probs,V,1, p+o.W,D,1, dhh,D,0);           // dH = dL W
+            gemm(V,D,R, probs,1,V, hbuf,D,1, gr+o.W,D,1);         // gW += dL^T H
+            LAUNCH(k_backward,B,256,shb,p,o,perms,rev_ptr,rev_i,rev_sp,xc,so,
+                   hbuf,dhh,dxin,dhg,D,K,S,T);                     // hbuf reused as pre
+            LAUNCH(k_grad_sp,(D*K+255)/256,256,0,gr,o,hbuf,xf,idxT,D,K,R);
+            LAUNCH(k_grad_gb,(S*D+255)/256,256,0,gr,o,u,xc,D,S,R);
+            LAUNCH(k_grad_embed,(D+255)/256,256,0,p,gr,o,xs,dxin,D,R);
             float hloss=0;
             CUDA_CHECK(cudaMemcpy(&hloss,dloss,4,cudaMemcpyDeviceToHost));
             total_loss+=hloss/T;
@@ -547,12 +591,13 @@ struct GpuTrainer {
         }
         float bc1=1-powf(0.9f,(float)gstep), bc2=1-powf(0.999f,(float)gstep);
         long total=(long)mo.L.total;
-        k_adam<<<(unsigned)((total+255)/256),256>>>(p,m,v,gr,total,lr,bc1,bc2,c.batch);
+        LAUNCH(k_adam,(unsigned)((total+255)/256),256,0,p,m,v,gr,total,lr,bc1,bc2,c.batch);
+        refresh();
         CUDA_CHECK(cudaGetLastError());
         return total_loss/c.batch;
     }
 };
-#endif // __CUDACC__
+#endif // HAVE_GPU_PATH
 
 static bool parse_args(int argc,char**argv,Config& c){
     for(int i=1;i<argc;i++){
@@ -630,6 +675,10 @@ int main(int argc,char**argv){
             fprintf(stderr,"--device cuda but no CUDA device found\n"); return 1;
         }
     }
+    if(use_cuda && c.D>MAX_GPU_D){
+        fprintf(stderr,"CUDA path supports D<=%d (shared memory); use --device cpu\n",MAX_GPU_D);
+        return 1;
+    }
 #else
     if(c.device=="cuda"){
         fprintf(stderr,"built without CUDA; rebuild with nvcc -arch=sm_30\n"); return 1;
@@ -665,7 +714,6 @@ int main(int argc,char**argv){
             printf("STEP %ld loss %.4f lr %.6f elapsed %.1fs rate %.2f steps/s\n",
                    gstep,loss,lr,sec,step/sec);
             fflush(stdout);
-            // stop file: GUI / external process can create "<out>.stop" for graceful stop
             { std::string sf=c.out+".stop"; FILE* ff=fopen(sf.c_str(),"r");
               if(ff){ fclose(ff); remove(sf.c_str()); g_stop=1; } }
         }
