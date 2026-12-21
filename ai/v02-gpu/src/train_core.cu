@@ -276,7 +276,8 @@ struct CpuTrainer {
         for(long i=0;i<(long)mo.L.total;i++){
             float gr=0; for(int t=0;t<NT;t++) gr+=grads[t][i];
             gr/=mo.c.batch;
-            gr=std::min(1.0f,std::max(-1.0f,gr));
+            if(gr>1) gr=1;
+            if(gr<-1) gr=-1;
             mo.m[i]=0.9f*mo.m[i]+0.1f*gr;
             mo.v[i]=0.999f*mo.v[i]+0.001f*gr*gr;
             mo.p[i]-=lr*(mo.m[i]/bc1)/(sqrtf(mo.v[i]/bc2)+1e-8f);
