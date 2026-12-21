@@ -96,27 +96,47 @@ def load_catalog() -> list:
     reader = csv.reader(io.StringIO(raw_csv))
     header = [h.strip() for h in next(reader)]
 
-    def col(name: str) -> int:
+    def col(name: str, required: bool = True) -> int:
+        if name in header:
+            return header.index(name)
         for i, h in enumerate(header):
             if name in h:
                 return i
-        raise KeyError(f'Column not found: {name}')
+        if required:
+            raise KeyError(f'Column not found: {name} (header: {header})')
+        return -1
 
+    c_id     = col('作品ID')
     c_copy   = col('作品著作権フラグ')
     c_html   = col('HTMLファイルURL')
     c_title  = col('作品名')
-    c_author = col('著者名')
+    c_last   = col('姓')
+    c_first  = col('名') if '名' in header else -1
+    c_role   = col('役割フラグ', required=False)
+    c_kana   = col('文字遣い種別', required=False)
 
-    works = []
+    works, seen = [], set()
     for row in reader:
-        if len(row) <= c_html:
+        if len(row) <= max(c_html, c_last):
             continue
         if row[c_copy].strip() != 'なし':
+            continue
+        if c_role >= 0 and row[c_role].strip() not in ('', '著者'):
+            continue
+        # modern orthography reads closest to today's Japanese
+        if c_kana >= 0 and row[c_kana].strip() != '新字新仮名':
+            continue
+        wid = row[c_id].strip()
+        if wid in seen:
             continue
         url = row[c_html].strip()
         if not url.startswith('http'):
             continue
-        works.append((row[c_title].strip(), row[c_author].strip(), url))
+        seen.add(wid)
+        author = row[c_last].strip() + (row[c_first].strip() if c_first >= 0 else '')
+        works.append((row[c_title].strip(), author, url))
+    # catalog is sorted by author; shuffle so 300 works span many authors
+    random.Random(20261221).shuffle(works)
     print(f'  {len(works):,} public-domain works with HTML available')
     return works
 
