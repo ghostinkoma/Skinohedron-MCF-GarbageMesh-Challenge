@@ -29,7 +29,7 @@ echo [INFO] Loading VS 2019 environment from %VS2019%
 call "%VS2019%\VC\Auxiliary\Build\vcvars64.bat" >nul
 
 echo [INFO] Building train_core.exe with CUDA sm_30 ...
-"%NVCC%" -O3 -arch=sm_30 -Xcompiler "/openmp" -o train_core.exe src\train_core.cu
+"%NVCC%" -O3 -arch=sm_30 -Xcompiler /openmp,/wd4819 -o train_core.exe src\train_core.cu
 if errorlevel 1 (
     echo [WARN] CUDA build failed. Falling back to CPU build.
     goto cpu_build
