@@ -401,8 +401,8 @@ __global__ void k_bias_grad(float* gr,GpuOff o,const float* dl,int R){
 // Backward recurrence over all T steps (reverse). dhh = head gradient into h.
 // Outputs: pre [R,D] (sparse pre-activation grads), xc overwritten with the
 // scatter pre-activation grads, dxin [R,D] (grad wrt layer input x).
-__global__ void k_backward(const float* p,GpuOff o,const int* perms,const int* rev_ptr,
-                           const int* rev_i,const float* rev_sp,float* xc,const float* so,
+__global__ void k_backward(const float* p,GpuOff o,const int* perms,const int* deg,
+                           const int* ell_i,const float* ell_sp,float* xc,const float* so,
                            float* pre,const float* dhh,float* dxin,float* dhg,
                            int D,int K,int S,int T){
     DYN_SHARED(sh); float* dx=sh; float* dy=sh+D;
@@ -417,8 +417,8 @@ __global__ void k_backward(const float* p,GpuOff o,const int* perms,const int* r
         }
         __syncthreads();
         for(int j=threadIdx.x;j<D;j+=blockDim.x){
-            float acc=dh[j];
-            for(int e=rev_ptr[j];e<rev_ptr[j+1];e++) acc+=dy[rev_i[e]]*rev_sp[e];
+            float acc=dh[j]; int dg=deg[j];
+            for(int sl=0;sl<dg;sl++){ size_t e=(size_t)sl*D+j; acc+=dy[ell_i[e]]*ell_sp[e]; }
             dx[j]=acc;
         }
         __syncthreads();
@@ -440,13 +440,26 @@ __global__ void k_backward(const float* p,GpuOff o,const int* perms,const int* r
     }
 }
 
-// thread e = k*D+i owns sp[i,k]
+// thread w owns sp[i, 8*kg .. 8*kg+7]; xf rows are staged in shared memory
+// RC rows at a time so the random j lookups hit shared, not global, memory.
 __global__ void k_grad_sp(float* gr,GpuOff o,const float* pre,const float* xf,
-                          const int* idxT,int D,int K,int R){
-    int e=blockIdx.x*blockDim.x+threadIdx.x; if(e>=D*K) return;
-    int k=e/D, i=e%D, j=idxT[e]; float acc=0;
-    for(int r=0;r<R;r++) acc+=pre[(size_t)r*D+i]*xf[(size_t)r*D+j];
-    gr[o.sp+(size_t)i*K+k]+=acc;
+                          const int* idxT,int D,int K,int R,int RC){
+    DYN_SHARED(sh);
+    int w=blockIdx.x*blockDim.x+threadIdx.x, KG=(K+7)/8;
+    bool act=w<D*KG; int i=w%D, kg=w/D;
+    int j[8]; float acc[8];
+    for(int q=0;q<8;q++){ int k=kg*8+q; j[q]=(act&&k<K)?idxT[(size_t)k*D+i]:0; acc[q]=0; }
+    for(int r0=0;r0<R;r0+=RC){
+        int nr=R-r0<RC?R-r0:RC;
+        __syncthreads();
+        for(int x=threadIdx.x;x<nr*D;x+=blockDim.x) sh[x]=xf[(size_t)r0*D+x];
+        __syncthreads();
+        if(act) for(int rr=0;rr<nr;rr++){
+            float pv=pre[(size_t)(r0+rr)*D+i]; const float* row=sh+(size_t)rr*D;
+            for(int q=0;q<8;q++) acc[q]+=pv*row[j[q]];
+        }
+    }
+    if(act) for(int q=0;q<8;q++){ int k=kg*8+q; if(k<K) gr[o.sp+(size_t)i*K+k]+=acc[q]; }
 }
 __global__ void k_grad_gb(float* gr,GpuOff o,const float* u,const float* dpre,int D,int S,int R){
     int e=blockIdx.x*blockDim.x+threadIdx.x; if(e>=S*D) return;
@@ -476,13 +489,17 @@ __global__ void k_adam(float* p,float* m,float* v,const float* gr,long total,
     v[i]=0.999f*v[i]+0.001f*g*g;
     p[i]-=lr*(m[i]/bc1)/(sqrtf(v[i]/bc2)+1e-8f);
 }
-// Coalesced working copies of sp: spT[k*D+i] and rev_sp[e] = sp[rev_src[e]].
-__global__ void k_refresh_sp(const float* p,GpuOff o,const int* rev_src,float* spT,
-                             float* rev_sp,int D,int K){
+// Coalesced working copies of sp: spT[k*D+i], and the ELL (slot-major)
+// reverse table ell_sp[slot*D+j] = sp[ell_src[slot*D+j]] (0 for padding).
+__global__ void k_refresh_sp(const float* p,GpuOff o,float* spT,int D,int K){
     int e=blockIdx.x*blockDim.x+threadIdx.x; if(e>=D*K) return;
     int k=e/D, i=e%D;
     spT[e]=p[o.sp+(size_t)i*K+k];
-    rev_sp[e]=p[o.sp+rev_src[e]];
+}
+__global__ void k_refresh_ell(const float* p,GpuOff o,const int* ell_src,float* ell_sp,int n){
+    int e=blockIdx.x*blockDim.x+threadIdx.x; if(e>=n) return;
+    int src=ell_src[e];
+    ell_sp[e]=src>=0?p[o.sp+src]:0.0f;
 }
 
 static void gemm(int M,int N,int Kd,const float* A,int sam,int sak,
@@ -493,8 +510,8 @@ static void gemm(int M,int N,int Kd,const float* A,int sam,int sak,
 
 struct GpuTrainer {
     Model& mo; GpuOff o; int Bm;
-    float *p,*gr,*m,*v,*u,*xc,*xf,*so,*hbuf,*dhh,*dxin,*probs,*hcur,*dhg,*dloss,*spT,*rev_sp;
-    int *perms,*idxT,*rev_ptr,*rev_i,*rev_src; unsigned char *xs,*ys;
+    float *p,*gr,*m,*v,*u,*xc,*xf,*so,*hbuf,*dhh,*dxin,*probs,*hcur,*dhg,*dloss,*spT,*ell_sp;
+    int *perms,*idxT,*deg,*ell_i,*ell_src; int maxdeg; unsigned char *xs,*ys;
     explicit GpuTrainer(Model& model, size_t cache_cap=384u*1024*1024): mo(model) {
         const Config& c=mo.c; int D=c.D,K=c.K,S=c.S,T=c.T;
         o={(int)mo.L.E,(int)mo.L.W,(int)mo.L.bo,(int)mo.L.g,(int)mo.L.b,
@@ -510,31 +527,34 @@ struct GpuTrainer {
         CUDA_CHECK(cudaMemcpy(m,mo.m.data(),P*4,cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(v,mo.v.data(),P*4,cudaMemcpyHostToDevice));
 
-        // index tables: transposed sp_idx, and CSR of sp_idx by target neuron
+        // index tables: transposed sp_idx, and an ELL (slot-major) reverse
+        // index of sp_idx by target neuron so the backward gather is coalesced
         size_t DK=(size_t)D*K;
-        std::vector<int> hidxT(DK), hptr(D+1,0), hrev_i(DK), hrev_src(DK);
+        std::vector<int> hidxT(DK), hdeg(D,0);
         for(int i=0;i<D;i++) for(int k=0;k<K;k++){
             int j=mo.sp_idx[(size_t)i*K+k];
-            hidxT[(size_t)k*D+i]=j; hptr[j+1]++;
+            hidxT[(size_t)k*D+i]=j; hdeg[j]++;
         }
-        for(int j=0;j<D;j++) hptr[j+1]+=hptr[j];
-        std::vector<int> fill(hptr.begin(),hptr.end()-1);
+        maxdeg=1;
+        for(int j=0;j<D;j++) maxdeg=std::max(maxdeg,hdeg[j]);
+        size_t EL=(size_t)maxdeg*D;
+        std::vector<int> hell_i(EL,0), hell_src(EL,-1), fill(D,0);
         for(int i=0;i<D;i++) for(int k=0;k<K;k++){
-            int j=mo.sp_idx[(size_t)i*K+k], e=fill[j]++;
-            hrev_i[e]=i; hrev_src[e]=i*K+k;
+            int j=mo.sp_idx[(size_t)i*K+k]; size_t e=(size_t)(fill[j]++)*D+j;
+            hell_i[e]=i; hell_src[e]=i*K+k;
         }
         CUDA_CHECK(cudaMalloc((void**)&perms,mo.perms.size()*4));
         CUDA_CHECK(cudaMemcpy(perms,mo.perms.data(),mo.perms.size()*4,cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMalloc((void**)&idxT,DK*4));
         CUDA_CHECK(cudaMemcpy(idxT,hidxT.data(),DK*4,cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMalloc((void**)&rev_ptr,(D+1)*4));
-        CUDA_CHECK(cudaMemcpy(rev_ptr,hptr.data(),(D+1)*4,cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMalloc((void**)&rev_i,DK*4));
-        CUDA_CHECK(cudaMemcpy(rev_i,hrev_i.data(),DK*4,cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMalloc((void**)&rev_src,DK*4));
-        CUDA_CHECK(cudaMemcpy(rev_src,hrev_src.data(),DK*4,cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc((void**)&deg,D*4));
+        CUDA_CHECK(cudaMemcpy(deg,hdeg.data(),D*4,cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc((void**)&ell_i,EL*4));
+        CUDA_CHECK(cudaMemcpy(ell_i,hell_i.data(),EL*4,cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMalloc((void**)&ell_src,EL*4));
+        CUDA_CHECK(cudaMemcpy(ell_src,hell_src.data(),EL*4,cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMalloc((void**)&spT,DK*4));
-        CUDA_CHECK(cudaMalloc((void**)&rev_sp,DK*4));
+        CUDA_CHECK(cudaMalloc((void**)&ell_sp,EL*4));
 
         size_t R=(size_t)Bm*T, cache=R*S*D;
         CUDA_CHECK(cudaMalloc((void**)&u,cache*4)); CUDA_CHECK(cudaMalloc((void**)&xc,cache*4));
@@ -549,8 +569,9 @@ struct GpuTrainer {
         refresh();
     }
     void refresh(){
-        int DK=mo.c.D*mo.c.K;
-        LAUNCH(k_refresh_sp,(DK+255)/256,256,0,p,o,rev_src,spT,rev_sp,mo.c.D,mo.c.K);
+        int DK=mo.c.D*mo.c.K, EL=maxdeg*mo.c.D;
+        LAUNCH(k_refresh_sp,(DK+255)/256,256,0,p,o,spT,mo.c.D,mo.c.K);
+        LAUNCH(k_refresh_ell,(EL+255)/256,256,0,p,o,ell_src,ell_sp,EL);
     }
     void sync_to_host(){
         size_t P=mo.L.total;
@@ -561,6 +582,7 @@ struct GpuTrainer {
     double step(const unsigned char* data,long n,long gstep,float lr){
         const Config& c=mo.c; int D=c.D,K=c.K,S=c.S,T=c.T;
         size_t shb=(size_t)2*D*sizeof(float);
+        int rc=std::max(1,8192/D);             // xf rows per shared tile (<=32 KB)
         CUDA_CHECK(cudaMemset(gr,0,mo.L.total*4));
         double total_loss=0; int seq_done=0;
         std::vector<unsigned char> hxs((size_t)Bm*T),hys((size_t)Bm*T);
@@ -580,9 +602,10 @@ struct GpuTrainer {
             LAUNCH(k_bias_grad,1,256,0,gr,o,probs,R);
             gemm(R,D,V, probs,V,1, p+o.W,D,1, dhh,D,0);           // dH = dL W
             gemm(V,D,R, probs,1,V, hbuf,D,1, gr+o.W,D,1);         // gW += dL^T H
-            LAUNCH(k_backward,B,256,shb,p,o,perms,rev_ptr,rev_i,rev_sp,xc,so,
+            LAUNCH(k_backward,B,256,shb,p,o,perms,deg,ell_i,ell_sp,xc,so,
                    hbuf,dhh,dxin,dhg,D,K,S,T);                     // hbuf reused as pre
-            LAUNCH(k_grad_sp,(D*K+255)/256,256,0,gr,o,hbuf,xf,idxT,D,K,R);
+            LAUNCH(k_grad_sp,(D*((K+7)/8)+255)/256,256,(size_t)rc*D*sizeof(float),
+                   gr,o,hbuf,xf,idxT,D,K,R,rc);
             LAUNCH(k_grad_gb,(S*D+255)/256,256,0,gr,o,u,xc,D,S,R);
             LAUNCH(k_grad_embed,(D+255)/256,256,0,p,gr,o,xs,dxin,D,R);
             float hloss=0;

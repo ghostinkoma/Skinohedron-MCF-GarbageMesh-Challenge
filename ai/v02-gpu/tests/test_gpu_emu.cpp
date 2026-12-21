@@ -34,5 +34,6 @@ int main() {
     int fails = 0;
     fails += run(32, 4, 3, 6, 4, 384u << 20, 3);   // whole batch in one pass
     fails += run(24, 5, 2, 5, 5, 20000, 3);        // forces micro-batches incl. a short tail
+    fails += run(256, 12, 2, 12, 4, 384u << 20, 2); // K>8 groups; R=48 > 32 rows per shared tile
     return fails;
 }
