@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <cfloat>
 #include <csignal>
 #include <string>
 #include <vector>
@@ -56,6 +57,16 @@ static int safe_rename(const char* a,const char* b){ return rename(a,b); }
 
 static const int V = 256;
 static volatile sig_atomic_t g_stop = 0;
+// NaN compares false, so this rejects both NaN and +-inf
+static inline bool finite_f(float x){ return fabsf(x)<=FLT_MAX; }
+static bool all_finite(const float* a,size_t n){
+    for(size_t i=0;i<n;i++) if(!finite_f(a[i])) return false;
+    return true;
+}
+static void warn_skip(long gstep,long skipped){
+    printf("WARN non-finite loss/gradient at step %ld; update skipped (%ld so far)\n",gstep,skipped);
+    fflush(stdout);
+}
 static void on_signal(int){ g_stop = 1; }
 
 struct Config {
@@ -126,6 +137,11 @@ struct Model {
         }
     }
     bool save(const std::string& path, long gstep){
+        if(!all_finite(p.data(),L.total)){
+            fprintf(stderr,"refusing to save non-finite parameters to %s (step %ld)\n",
+                    path.c_str(),gstep);
+            return false;
+        }
         std::string tmp=path+".tmp";
         FILE* f=fopen(tmp.c_str(),"wb"); if(!f) return false;
         fwrite(p.data(),4,L.total,f);
@@ -167,7 +183,7 @@ struct Model {
 
 // ---------------- CPU path ----------------
 struct CpuTrainer {
-    Model& mo; int NT;
+    Model& mo; int NT; long skipped=0;
     std::vector<std::vector<float>> grads;
     explicit CpuTrainer(Model& m): mo(m) {
         NT=1;
@@ -267,7 +283,16 @@ struct CpuTrainer {
                 loss+=seq_grad(tid,data+st,data+st+1,grads[tid].data());
             }
         }
-        adam_update(lr,gstep);
+        int bad=finite_f((float)loss)?0:1;
+        if(!bad){
+            #pragma omp parallel for num_threads(NT) reduction(|:bad)
+            for(long i=0;i<(long)mo.L.total;i++){
+                float g=0; for(int t=0;t<NT;t++) g+=grads[t][i];
+                if(!finite_f(g)) bad=1;
+            }
+        }
+        if(bad) warn_skip(gstep,++skipped);
+        else adam_update(lr,gstep);
         return loss/c.batch;
     }
     void adam_update(float lr, long gstep){
@@ -479,6 +504,10 @@ __global__ void k_grad_embed(const float* p,float* gr,GpuOff o,const unsigned ch
     }
     gr[o.gin+i]+=ag;
 }
+__global__ void k_check_finite(const float* a,long n,int* flag){
+    long i=(long)blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<n && !(fabsf(a[i])<=FLT_MAX)) *flag=1;
+}
 __global__ void k_adam(float* p,float* m,float* v,const float* gr,long total,
                        float lr,float bc1,float bc2,int batch){
     long i=(long)blockIdx.x*blockDim.x+threadIdx.x;
@@ -511,7 +540,8 @@ static void gemm(int M,int N,int Kd,const float* A,int sam,int sak,
 struct GpuTrainer {
     Model& mo; GpuOff o; int Bm;
     float *p,*gr,*m,*v,*u,*xc,*xf,*so,*hbuf,*dhh,*dxin,*probs,*hcur,*dhg,*dloss,*spT,*ell_sp;
-    int *perms,*idxT,*deg,*ell_i,*ell_src; int maxdeg; unsigned char *xs,*ys;
+    int *perms,*idxT,*deg,*ell_i,*ell_src,*dflag; int maxdeg; unsigned char *xs,*ys;
+    long skipped=0;
     explicit GpuTrainer(Model& model, size_t cache_cap=384u*1024*1024): mo(model) {
         const Config& c=mo.c; int D=c.D,K=c.K,S=c.S,T=c.T;
         o={(int)mo.L.E,(int)mo.L.W,(int)mo.L.bo,(int)mo.L.g,(int)mo.L.b,
@@ -565,6 +595,7 @@ struct GpuTrainer {
         CUDA_CHECK(cudaMalloc((void**)&hcur,(size_t)Bm*D*4));
         CUDA_CHECK(cudaMalloc((void**)&dhg,(size_t)Bm*D*4));
         CUDA_CHECK(cudaMalloc((void**)&dloss,4));
+        CUDA_CHECK(cudaMalloc((void**)&dflag,4));
         CUDA_CHECK(cudaMalloc((void**)&xs,R)); CUDA_CHECK(cudaMalloc((void**)&ys,R));
         refresh();
     }
@@ -613,10 +644,19 @@ struct GpuTrainer {
             total_loss+=hloss/T;
             seq_done+=B;
         }
-        float bc1=1-powf(0.9f,(float)gstep), bc2=1-powf(0.999f,(float)gstep);
         long total=(long)mo.L.total;
-        LAUNCH(k_adam,(unsigned)((total+255)/256),256,0,p,m,v,gr,total,lr,bc1,bc2,c.batch);
-        refresh();
+        unsigned nb=(unsigned)((total+255)/256);
+        int hflag=0;
+        CUDA_CHECK(cudaMemset(dflag,0,4));
+        LAUNCH(k_check_finite,nb,256,0,gr,total,dflag);
+        CUDA_CHECK(cudaMemcpy(&hflag,dflag,4,cudaMemcpyDeviceToHost));
+        if(hflag || !finite_f((float)total_loss)){
+            warn_skip(gstep,++skipped);
+        } else {
+            float bc1=1-powf(0.9f,(float)gstep), bc2=1-powf(0.999f,(float)gstep);
+            LAUNCH(k_adam,nb,256,0,p,m,v,gr,total,lr,bc1,bc2,c.batch);
+            refresh();
+        }
         CUDA_CHECK(cudaGetLastError());
         return total_loss/c.batch;
     }
@@ -754,7 +794,8 @@ int main(int argc,char**argv){
 #ifdef __CUDACC__
     if(gpu) gpu->sync_to_host();
 #endif
-    mo.save(c.out,final_step);
+    if(!mo.save(c.out,final_step))
+        fprintf(stderr,"final save failed; %s keeps the last good checkpoint\n",c.out.c_str());
     double sec=now_sec()-t0;
     printf("DONE steps %ld elapsed %.1fs rate %.2f steps/s saved %s\n",
            done,sec,done/sec,c.out.c_str());
