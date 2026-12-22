@@ -1,0 +1,129 @@
+"""Generate text from a train_core (v02) model.
+
+Usage:
+    python generate.py aozora300.bin "吾輩は猫である。" --len 400
+    python generate.py aozora300.bin "春の夜" --temp 0.7 --topk 40 --seed 1
+    python generate.py aozora300.bin --eval corpus_clean.txt     # mean loss/byte
+
+D/K/S are read from "<model>.meta" (written by train_core).
+"""
+import argparse
+import codecs
+import sys
+from pathlib import Path
+
+import numpy as np
+
+V = 256
+
+
+class Model:
+    def __init__(self, path):
+        meta = {}
+        for line in Path(str(path) + '.meta').read_text().splitlines():
+            if '=' in line:
+                k, v = line.split('=', 1)
+                meta[k.strip()] = int(v)
+        D, K, S = meta['D'], meta['K'], meta['S']
+        raw = Path(path).read_bytes()
+        n_f = V * D * 2 + V + S * D * 2 + D + D * K
+        n_i = S * D + D * K
+        if len(raw) != 4 * (n_f + n_i):
+            sys.exit(f'{path}: size {len(raw)} does not match D={D} K={K} S={S}')
+        f = np.frombuffer(raw, np.float32, n_f)
+        i = np.frombuffer(raw, np.int32, n_i, offset=4 * n_f)
+        o = 0
+
+        def take(n, shape):
+            nonlocal o
+            a = f[o:o + n].reshape(shape); o += n
+            return a
+        self.E = take(V * D, (V, D)); self.W = take(V * D, (V, D)); self.bo = take(V, (V,))
+        self.g = take(S * D, (S, D)); self.b = take(S * D, (S, D))
+        self.gin = take(D, (D,)); self.sp = take(D * K, (D, K))
+        self.perms = i[:S * D].reshape(S, D)
+        self.sp_idx = i[S * D:].reshape(D, K)
+        if not np.isfinite(f).all():
+            sys.exit(f'{path}: parameters contain NaN/inf')
+        self.D, self.K, self.S, self.step = D, K, S, meta.get('step', 0)
+        self.inv_sqrt_k = np.float32(1.0 / np.sqrt(K))
+
+    def init_state(self):
+        return np.zeros(self.D, np.float32)
+
+    def step_logits(self, h, tok):
+        x = h + self.gin * self.E[tok]
+        for s in range(self.S):
+            m = 0.5 * x.reshape(-1, 4).sum(1)
+            y = np.repeat(m, 4) - x
+            x = np.tanh(self.g[s] * y[self.perms[s]] + self.b[s])
+        s2 = np.tanh((self.sp * x[self.sp_idx]).sum(1) * self.inv_sqrt_k)
+        h = x + np.float32(0.5) * s2
+        return h, self.W @ h + self.bo
+
+
+def sample(logits, temp, topk, rng):
+    if temp <= 0:
+        return int(np.argmax(logits))
+    z = logits.astype(np.float64) / temp
+    if topk and topk < V:
+        cut = np.partition(z, -topk)[-topk]
+        z = np.where(z >= cut, z, -np.inf)
+    z -= z.max()
+    p = np.exp(z); p /= p.sum()
+    return int(rng.choice(V, p=p))
+
+
+def generate(mo, prompt, n, temp, topk, seed):
+    rng = np.random.default_rng(seed)
+    dec = codecs.getincrementaldecoder('utf-8')('replace')
+    h = mo.init_state()
+    data = prompt.encode('utf-8') or b'\n'
+    for tok in data[:-1]:
+        h, _ = mo.step_logits(h, tok)
+    tok = data[-1]
+    sys.stdout.write(prompt); sys.stdout.flush()
+    for _ in range(n):
+        h, logits = mo.step_logits(h, tok)
+        tok = sample(logits, temp, topk, rng)
+        sys.stdout.write(dec.decode(bytes([tok]))); sys.stdout.flush()
+    sys.stdout.write(dec.decode(b'', final=True) + '\n')
+
+
+def evaluate(mo, path, nbytes, T):
+    data = Path(path).read_bytes()[:nbytes]
+    total, count = 0.0, 0
+    for st in range(0, len(data) - T - 1, T):
+        h = mo.init_state()
+        for t in range(T):
+            h, lg = mo.step_logits(h, data[st + t])
+            lg = lg.astype(np.float64)
+            mx = lg.max()
+            total += np.log(np.exp(lg - mx).sum()) + mx - lg[data[st + t + 1]]
+            count += 1
+    print(f'mean loss {total / count:.4f} nats/byte over {count} bytes (T={T})')
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('model')
+    ap.add_argument('prompt', nargs='?', default='')
+    ap.add_argument('--len', type=int, default=300, help='bytes to generate (Japanese: 3 bytes/char)')
+    ap.add_argument('--temp', type=float, default=0.8)
+    ap.add_argument('--topk', type=int, default=40)
+    ap.add_argument('--seed', type=int, default=None)
+    ap.add_argument('--eval', metavar='FILE')
+    ap.add_argument('--eval-bytes', type=int, default=20000)
+    ap.add_argument('--T', type=int, default=64)
+    a = ap.parse_args()
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8')
+    mo = Model(a.model)
+    if a.eval:
+        evaluate(mo, a.eval, a.eval_bytes, a.T)
+    else:
+        generate(mo, a.prompt, a.len, a.temp, a.topk, a.seed)
+
+
+if __name__ == '__main__':
+    main()
