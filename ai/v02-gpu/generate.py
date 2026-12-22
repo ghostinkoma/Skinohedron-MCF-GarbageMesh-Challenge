@@ -83,6 +83,28 @@ _FIRST = {0xE0: _range(0xA0, 0xBF), 0xED: _range(0x80, 0x9F),
           0xF0: _range(0x90, 0xBF), 0xF4: _range(0x80, 0x8F)}
 
 
+class Vocab:
+    """Byte-prefix masks for characters that occur >= min_count times in a file,
+    so sampling can only produce characters the corpus actually uses."""
+    def __init__(self, path, min_count):
+        from collections import Counter
+        cnt = Counter(Path(path).read_text(encoding='utf-8', errors='ignore'))
+        self.masks = {}
+        n = 0
+        for ch, c in cnt.items():
+            if c < min_count or ch == '\ufffd':
+                continue
+            b = ch.encode('utf-8')
+            for k in range(len(b)):
+                m = self.masks.setdefault(b[:k], np.zeros(V, bool))
+                m[b[k]] = True
+            n += 1
+        self.size = n
+
+    def allowed(self, prefix):
+        return self.masks.get(prefix)
+
+
 def sample(logits, temp, topk, rng, allowed=None):
     z = logits.astype(np.float64)
     if allowed is not None:
@@ -98,7 +120,7 @@ def sample(logits, temp, topk, rng, allowed=None):
     return int(rng.choice(V, p=p))
 
 
-def generate(mo, prompt, n, temp, topk, seed, raw=False):
+def generate(mo, prompt, n, temp, topk, seed, raw=False, vocab=None):
     rng = np.random.default_rng(seed)
     dec = codecs.getincrementaldecoder('utf-8')('replace')
     h = mo.init_state()
@@ -107,11 +129,14 @@ def generate(mo, prompt, n, temp, topk, seed, raw=False):
         h, _ = mo.step_logits(h, tok)
     tok = data[-1]
     sys.stdout.write(prompt); sys.stdout.flush()
-    pending, first = 0, _CONT         # continuation bytes still owed
+    pending, first, cur = 0, _CONT, b''  # continuation bytes still owed
     i = 0
     while i < n or pending:           # finish the last character
         h, logits = mo.step_logits(h, tok)
-        allowed = None if raw else (first if pending else _START)
+        if vocab is not None:
+            allowed = vocab.allowed(cur)
+        else:
+            allowed = None if raw else (first if pending else _START)
         tok = sample(logits, temp, topk, rng, allowed)
         if pending:
             pending -= 1
@@ -119,6 +144,7 @@ def generate(mo, prompt, n, temp, topk, seed, raw=False):
         elif tok >= 0x80:
             pending = utf8_need(tok)
             first = _FIRST.get(tok, _CONT)
+        cur = cur + bytes([tok]) if pending else b''
         sys.stdout.write(dec.decode(bytes([tok]))); sys.stdout.flush()
         i += 1
     sys.stdout.write(dec.decode(b'', final=True) + '\n')
@@ -147,6 +173,8 @@ def main():
     ap.add_argument('--topk', type=int, default=40)
     ap.add_argument('--seed', type=int, default=None)
     ap.add_argument('--raw', action='store_true', help='no UTF-8 constraint when sampling')
+    ap.add_argument('--vocab', metavar='FILE', help='only emit characters seen in FILE')
+    ap.add_argument('--min-count', type=int, default=2, help='with --vocab: minimum occurrences')
     ap.add_argument('--eval', metavar='FILE')
     ap.add_argument('--eval-bytes', type=int, default=20000)
     ap.add_argument('--T', type=int, default=64)
@@ -157,7 +185,11 @@ def main():
     if a.eval:
         evaluate(mo, a.eval, a.eval_bytes, a.T)
     else:
-        generate(mo, a.prompt, a.len, a.temp, a.topk, a.seed, a.raw)
+        vocab = None
+        if a.vocab:
+            vocab = Vocab(a.vocab, a.min_count)
+            print(f'[vocab: {vocab.size} characters with >= {a.min_count} occurrences]', file=sys.stderr)
+        generate(mo, a.prompt, a.len, a.temp, a.topk, a.seed, a.raw, vocab)
 
 
 if __name__ == '__main__':
