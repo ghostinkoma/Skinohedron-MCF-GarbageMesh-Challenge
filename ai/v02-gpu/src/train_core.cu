@@ -173,7 +173,10 @@ struct Model {
     bool load_adam(const std::string& path, long* step_out){
         FILE* f=fopen(path.c_str(),"rb"); if(!f) return false;
         long gs=0; if(fread(&gs,sizeof gs,1,f)!=1){ fclose(f); return false; }
-        size_t ok=fread(m.data(),4,L.total,f)+fread(v.data(),4,L.total,f);
+        // two statements: the operands of '+' have no evaluation order, and MSVC
+        // read v first, which swapped m and v on resume (negative v -> NaN)
+        size_t ok=fread(m.data(),4,L.total,f);
+        ok+=fread(v.data(),4,L.total,f);
         fclose(f);
         if(ok!=2*L.total) return false;
         if(step_out) *step_out=gs;
