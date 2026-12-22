@@ -62,10 +62,34 @@ class Model:
         return h, self.W @ h + self.bo
 
 
-def sample(logits, temp, topk, rng):
+# Byte-level models can glue bytes of different characters together; restrict
+# each sampled byte to what keeps the output valid UTF-8 (no lone continuation
+# bytes, no truncated characters, no overlong/invalid lead bytes).
+_ALL = np.arange(V)
+_START = ((_ALL < 0x80) | ((_ALL >= 0xC2) & (_ALL <= 0xF4))) & (_ALL != 0)
+_CONT = (_ALL >= 0x80) & (_ALL <= 0xBF)
+
+
+def utf8_need(lead):
+    return 1 if lead < 0xE0 else 2 if lead < 0xF0 else 3
+
+
+def _range(lo, hi):
+    return (_ALL >= lo) & (_ALL <= hi)
+
+
+# first continuation byte is narrower for these leads (RFC 3629)
+_FIRST = {0xE0: _range(0xA0, 0xBF), 0xED: _range(0x80, 0x9F),
+          0xF0: _range(0x90, 0xBF), 0xF4: _range(0x80, 0x8F)}
+
+
+def sample(logits, temp, topk, rng, allowed=None):
+    z = logits.astype(np.float64)
+    if allowed is not None:
+        z = np.where(allowed, z, -np.inf)
     if temp <= 0:
-        return int(np.argmax(logits))
-    z = logits.astype(np.float64) / temp
+        return int(np.argmax(z))
+    z = z / temp
     if topk and topk < V:
         cut = np.partition(z, -topk)[-topk]
         z = np.where(z >= cut, z, -np.inf)
@@ -74,7 +98,7 @@ def sample(logits, temp, topk, rng):
     return int(rng.choice(V, p=p))
 
 
-def generate(mo, prompt, n, temp, topk, seed):
+def generate(mo, prompt, n, temp, topk, seed, raw=False):
     rng = np.random.default_rng(seed)
     dec = codecs.getincrementaldecoder('utf-8')('replace')
     h = mo.init_state()
@@ -83,10 +107,20 @@ def generate(mo, prompt, n, temp, topk, seed):
         h, _ = mo.step_logits(h, tok)
     tok = data[-1]
     sys.stdout.write(prompt); sys.stdout.flush()
-    for _ in range(n):
+    pending, first = 0, _CONT         # continuation bytes still owed
+    i = 0
+    while i < n or pending:           # finish the last character
         h, logits = mo.step_logits(h, tok)
-        tok = sample(logits, temp, topk, rng)
+        allowed = None if raw else (first if pending else _START)
+        tok = sample(logits, temp, topk, rng, allowed)
+        if pending:
+            pending -= 1
+            first = _CONT
+        elif tok >= 0x80:
+            pending = utf8_need(tok)
+            first = _FIRST.get(tok, _CONT)
         sys.stdout.write(dec.decode(bytes([tok]))); sys.stdout.flush()
+        i += 1
     sys.stdout.write(dec.decode(b'', final=True) + '\n')
 
 
@@ -112,6 +146,7 @@ def main():
     ap.add_argument('--temp', type=float, default=0.8)
     ap.add_argument('--topk', type=int, default=40)
     ap.add_argument('--seed', type=int, default=None)
+    ap.add_argument('--raw', action='store_true', help='no UTF-8 constraint when sampling')
     ap.add_argument('--eval', metavar='FILE')
     ap.add_argument('--eval-bytes', type=int, default=20000)
     ap.add_argument('--T', type=int, default=64)
@@ -122,7 +157,7 @@ def main():
     if a.eval:
         evaluate(mo, a.eval, a.eval_bytes, a.T)
     else:
-        generate(mo, a.prompt, a.len, a.temp, a.topk, a.seed)
+        generate(mo, a.prompt, a.len, a.temp, a.topk, a.seed, a.raw)
 
 
 if __name__ == '__main__':
