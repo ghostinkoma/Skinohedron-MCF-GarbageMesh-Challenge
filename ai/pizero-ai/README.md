@@ -14,6 +14,10 @@ Raspberry Pi Zero 2（512MB RAM）で動く小型AIシステム。
 - [SQL実装](docs/SQL_IMPLEMENTATION.md)
 - [Gemma Q8_0実測レポート](docs/GEMMA_Q8_REPORT.md)
 - [改善まとめ](docs/IMPROVEMENTS-2026-12-23.md)
+- [これまでの結果まとめ 2026-12-24（散乱モデル評価・アブレーション・Gemma 実測・保留中の実験）](docs/STATUS_2026-12-24.md)
+- [単語単位・学習接合部モデル計画と窓ブロック比較の設計](docs/WORD_JUNCTION_PLAN.md)
+- [配合コーパス学習 Colab 手順書](docs/COLAB_GUIDE.md)
+- [Gemma 3 270M の Pi 検証手順](docs/GEMMA_PI_CHECK.md)
 
 ## ソース
 - `src/scatter_server.py` — バックエンド（生成、ルール、persona、画像、TTS）
@@ -21,6 +25,9 @@ Raspberry Pi Zero 2（512MB RAM）で動く小型AIシステム。
 - `src/character_engine.py` — 感情状態エンジン
 - `src/infer_neon.c` — 散乱モデルNEON推論
 - `src/gru_mix60.py` — GRU対照実験
+- `src/window_bench.py` — 窓ブロック比較（四面体 vs MLP vs Transformer、PyTorch）
+- `colab/AL_window_bench.ipynb` — 上の比較を Colab T4 で回す 1 セル完結ノートブック（T4 待ちで未実行）
+- `tools/gemma_build/` — llama.cpp の Pi 向けクロスコンパイル（WSL＋zig cc、aarch64 静的リンク）、Gemma の GGUF 変換・量子化、Pi ベンチ用スクリプト
 
 ## 注意
 - UIは認証なし。LAN/Tailscale内のみで使用し、ポート開放しないこと
